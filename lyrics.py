@@ -1,5 +1,8 @@
+import logging
 import requests
 from typing import Optional, Dict
+
+logger = logging.getLogger(__name__)
 
 class LyricsFinder:
     LRCLIB_BASE_URL = "https://lrclib.net/api"
@@ -50,7 +53,7 @@ class LyricsFinder:
                             }
 
         except Exception as e:
-            print(f"Error fetching lyrics: {e}")
+            logger.warning(f"Error fetching lyrics: {e}")
 
         return None
 
@@ -75,6 +78,6 @@ class LyricsFinder:
                                 "lyrics": lyrics.strip(),
                             }
         except Exception as e:
-            print(f"Error searching by lyrics: {e}")
+            logger.warning(f"Error searching by lyrics: {e}")
 
         return None

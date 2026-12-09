@@ -1,7 +1,15 @@
 import re
+import json
+import logging
 import urllib.parse
 import requests
 from typing import Optional, Dict
+
+from downloader import is_allowed_music_url, is_safe_public_url
+
+logger = logging.getLogger(__name__)
+MAX_SPOTIFY_HTML_BYTES = 5 * 1024 * 1024  # 5 MB cap
+
 
 class SpotifyHelper:
     SPOTIFY_TRACK_REGEX = re.compile(
@@ -33,17 +41,34 @@ class SpotifyHelper:
         Extracts song title, artist, album, and thumbnail from a Spotify URL
         without requiring any Spotify Developer API keys.
         """
+        if not is_allowed_music_url(url):
+            logger.warning("Blocked disallowed Spotify URL")
+            return None
+
         try:
             # 1. Follow any redirects using TelegramBot user agent so Spotify renders full OG tags
             headers = {
                 "User-Agent": "TelegramBot (like TwitterBot)"
             }
-            res = requests.get(url, headers=headers, timeout=10, allow_redirects=True)
-            if res.status_code != 200:
-                return None
-            
-            final_url = res.url
-            html = res.text
+            with requests.get(url, headers=headers, timeout=10, allow_redirects=True, stream=True) as res:
+                if res.status_code != 200:
+                    return None
+                final_url = res.url
+                if not is_safe_public_url(final_url):
+                    logger.warning("Blocked unsafe redirected Spotify URL")
+                    return None
+
+                chunks = []
+                total_bytes = 0
+                for chunk in res.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_SPOTIFY_HTML_BYTES:
+                        logger.warning("Spotify response exceeded max size limit")
+                        return None
+                    chunks.append(chunk)
+                html = b"".join(chunks).decode(res.encoding or "utf-8", errors="replace")
 
             # Extract title and description regardless of attribute order
             title_match = (
@@ -83,7 +108,6 @@ class SpotifyHelper:
                 ld_match = re.search(r'<script type="application/ld\+json">(.*?)</script>', html, re.DOTALL)
                 if ld_match:
                     try:
-                        import json
                         data = json.loads(ld_match.group(1))
                         if not title:
                             title = data.get("name", "")
@@ -120,5 +144,5 @@ class SpotifyHelper:
             }
 
         except Exception as e:
-            print(f"Error resolving Spotify track: {e}")
+            logger.warning(f"Error resolving Spotify track: {e}")
             return None

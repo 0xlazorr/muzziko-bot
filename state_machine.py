@@ -98,6 +98,7 @@ class UserInteractionFSM:
         },
         UserInteractionState.PAGINATING: {
             UserInteractionState.PAGINATING,
+            UserInteractionState.SEARCH_DISPLAYED,
             UserInteractionState.DOWNLOADING,
             UserInteractionState.LYRICS_DISPLAYED,
             UserInteractionState.CANCELLED,
@@ -106,6 +107,8 @@ class UserInteractionFSM:
         UserInteractionState.DOWNLOADING: {
             UserInteractionState.IDLE,
             UserInteractionState.SEARCH_DISPLAYED,
+            UserInteractionState.LYRICS_DISPLAYED,
+            UserInteractionState.CANCELLED,
         },
         UserInteractionState.LYRICS_DISPLAYED: {
             UserInteractionState.IDLE,
@@ -116,6 +119,8 @@ class UserInteractionFSM:
         UserInteractionState.CANCELLED: {
             UserInteractionState.IDLE,
             UserInteractionState.SEARCH_DISPLAYED,
+            UserInteractionState.DOWNLOADING,
+            UserInteractionState.LYRICS_DISPLAYED,
         },
     }
 

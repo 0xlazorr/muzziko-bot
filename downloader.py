@@ -1,7 +1,11 @@
 import os
 import re
 import uuid
+import socket
 import asyncio
+import logging
+import ipaddress
+import urllib.parse
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 import requests
@@ -10,7 +14,78 @@ import yt_dlp
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, APIC, TIT2, TPE1, TALB
 
-from config import DOWNLOAD_DIR, AUDIO_QUALITY, MAX_FILE_SIZE_BYTES
+from config import DOWNLOAD_DIR, AUDIO_QUALITY, MAX_FILE_SIZE_BYTES, REQUEST_TIMEOUT
+from state_machine import DownloadJobFSM, DownloadJobState
+
+logger = logging.getLogger(__name__)
+
+MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024  # 10 MB cap for thumbnail downloads
+
+ALLOWED_MUSIC_HOSTS = frozenset({
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "soundcloud.com",
+    "www.soundcloud.com",
+    "m.soundcloud.com",
+    "on.soundcloud.com",
+    "open.spotify.com",
+    "spotify.link",
+    "spotify.app.link",
+    "spoti.fi",
+})
+
+
+def is_safe_public_url(url: str) -> bool:
+    """Validates that a URL uses http/https and resolves only to public IP addresses."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        hostname = parsed.hostname
+        if not hostname:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addrinfo = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        if not addrinfo:
+            return False
+        for entry in addrinfo:
+            ip_str = entry[4][0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def is_allowed_music_url(url: str) -> bool:
+    """Validates that a user-supplied URL is on an allowed music platform and resolves publicly."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        if parsed.scheme not in ("http", "https"):
+            return False
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if hostname not in ALLOWED_MUSIC_HOSTS:
+            return False
+        return is_safe_public_url(url.strip())
+    except Exception:
+        return False
+
+
+def _sanitize_id(raw_id: Optional[str]) -> str:
+    """Sanitizes a video/track ID for safe filename construction."""
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(raw_id or "track"))
+    return safe[:64] or "track"
 
 # Regex patterns for cleaning YouTube video titles
 NOISE_PATTERNS = [
@@ -76,32 +151,51 @@ def process_thumbnail(thumb_url_or_path: str, output_path: str) -> bool:
     """
     Downloads or converts any image (WEBP, PNG, JPG) to a standardized RGB JPEG.
     """
+    tmp_path = output_path + ".tmp"
     try:
         if thumb_url_or_path.startswith("http://") or thumb_url_or_path.startswith("https://"):
-            resp = requests.get(thumb_url_or_path, timeout=10)
-            if resp.status_code == 200:
-                with open(output_path + ".tmp", "wb") as f:
-                    f.write(resp.content)
-                img = Image.open(output_path + ".tmp")
-            else:
+            if not is_safe_public_url(thumb_url_or_path):
+                logger.warning("Blocked unsafe thumbnail URL")
                 return False
+            with requests.get(thumb_url_or_path, timeout=10, stream=True) as resp:
+                if resp.status_code != 200:
+                    return False
+                if not is_safe_public_url(resp.url):
+                    logger.warning("Blocked unsafe redirected thumbnail URL")
+                    return False
+                total_bytes = 0
+                with open(tmp_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_THUMBNAIL_BYTES:
+                            logger.warning("Thumbnail exceeded max size limit")
+                            return False
+                        f.write(chunk)
+            source_path = tmp_path
         else:
             if not os.path.exists(thumb_url_or_path):
                 return False
-            img = Image.open(thumb_url_or_path)
+            source_path = thumb_url_or_path
 
-        # Convert to RGB and resize to standard square cover art if desired
-        rgb_img = img.convert("RGB")
-        # Resize to max 600x600 keeping aspect ratio
-        rgb_img.thumbnail((600, 600), Image.Resampling.LANCZOS)
-        rgb_img.save(output_path, "JPEG", quality=90)
+        with Image.open(source_path) as img:
+            # Convert to RGB and resize to standard square cover art if desired
+            rgb_img = img.convert("RGB")
+            # Resize to max 600x600 keeping aspect ratio
+            rgb_img.thumbnail((600, 600), Image.Resampling.LANCZOS)
+            rgb_img.save(output_path, "JPEG", quality=90)
 
-        if os.path.exists(output_path + ".tmp"):
-            os.remove(output_path + ".tmp")
         return True
     except Exception as e:
-        print(f"Error processing thumbnail: {e}")
+        logger.warning(f"Error processing thumbnail: {e}")
         return False
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 class MusicDownloader:
@@ -118,6 +212,7 @@ class MusicDownloader:
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
+            "socket_timeout": REQUEST_TIMEOUT,
             "extractor_args": {
                 "youtube": {
                     "player_client": ["android", "ios", "mweb"]
@@ -195,8 +290,8 @@ class MusicDownloader:
         embeds ID3 metadata and album art.
         """
         task_id = str(uuid.uuid4())[:8]
+        fsm = DownloadJobFSM(task_id)
         output_template = str(DOWNLOAD_DIR / f"{task_id}_%(id)s.%(ext)s")
-        target_mp3_pattern = str(DOWNLOAD_DIR / f"{task_id}_*.mp3")
 
         ydl_opts = {
             "format": "bestaudio/best",
@@ -207,6 +302,8 @@ class MusicDownloader:
             "no_warnings": True,
             "retries": 5,
             "fragment_retries": 5,
+            "socket_timeout": REQUEST_TIMEOUT,
+            "max_filesize": MAX_FILE_SIZE_BYTES * 2,
             "extractor_args": {
                 "youtube": {
                     "player_client": ["android", "ios", "mweb"]
@@ -226,17 +323,30 @@ class MusicDownloader:
 
         try:
             target_url = url_or_id.strip()
-            if target_url.startswith("ytsearch") or target_url.startswith("http://") or target_url.startswith("https://"):
-                pass
+            if target_url.startswith("http://") or target_url.startswith("https://"):
+                if not is_allowed_music_url(target_url):
+                    fsm.transition_to(DownloadJobState.FAILED, "blocked disallowed URL")
+                    logger.warning("Blocked disallowed download URL")
+                    return None
+                fsm.transition_to(DownloadJobState.EXTRACTING_AUDIO, "direct URL download")
+            elif target_url.startswith("ytsearch"):
+                fsm.transition_to(DownloadJobState.SEARCHING, "ytsearch query")
             elif re.match(r"^[a-zA-Z0-9_-]{11}$", target_url):
                 target_url = f"https://www.youtube.com/watch?v={target_url}"
+                fsm.transition_to(DownloadJobState.EXTRACTING_AUDIO, "video ID download")
             else:
                 target_url = f"ytsearch1:{target_url}"
+                fsm.transition_to(DownloadJobState.SEARCHING, "search query download")
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(target_url, download=True)
                 if not info:
+                    fsm.transition_to(DownloadJobState.FAILED, "no info returned")
+                    MusicDownloader.cleanup(task_id)
                     return None
+
+                if fsm.current_state == DownloadJobState.SEARCHING:
+                    fsm.transition_to(DownloadJobState.EXTRACTING_AUDIO, "search resolved")
 
                 # If result is from ytsearch or playlist, extract the first entry
                 if "entries" in info and info["entries"]:
@@ -245,23 +355,33 @@ class MusicDownloader:
                     entry = info
 
                 if not entry:
+                    fsm.transition_to(DownloadJobState.FAILED, "empty entry")
+                    MusicDownloader.cleanup(task_id)
                     return None
 
-                video_id = entry.get("id")
+                safe_video_id = _sanitize_id(entry.get("id"))
                 raw_title = entry.get("title", "Unknown")
                 uploader = entry.get("uploader", "") or entry.get("channel", "")
                 duration = entry.get("duration", 0)
 
-                # Locate extracted MP3 file
-                mp3_path = DOWNLOAD_DIR / f"{task_id}_{video_id}.mp3"
-                if not mp3_path.exists():
+                # Locate extracted MP3 file safely within DOWNLOAD_DIR
+                download_root = DOWNLOAD_DIR.resolve()
+                mp3_path = (DOWNLOAD_DIR / f"{task_id}_{safe_video_id}.mp3").resolve()
+                if not mp3_path.is_relative_to(download_root) or not mp3_path.exists():
                     # Check wildcard match in download dir
-                    matches = list(DOWNLOAD_DIR.glob(f"{task_id}_*.mp3"))
+                    matches = [
+                        p.resolve() for p in DOWNLOAD_DIR.glob(f"{task_id}_*.mp3")
+                        if p.resolve().is_relative_to(download_root)
+                    ]
                     if matches:
                         mp3_path = matches[0]
                     else:
-                        print("MP3 file not found after extraction")
+                        fsm.transition_to(DownloadJobState.FAILED, "MP3 not found")
+                        logger.warning("MP3 file not found after extraction")
+                        MusicDownloader.cleanup(task_id)
                         return None
+
+                fsm.transition_to(DownloadJobState.TAGGING_METADATA, "embedding ID3 tags")
 
                 # Clean Title & Artist or use custom metadata (e.g. from Spotify)
                 if custom_metadata:
@@ -275,18 +395,19 @@ class MusicDownloader:
                     thumb_source = entry.get("thumbnail")
 
                 # Prepare thumbnail
-                thumb_path = DOWNLOAD_DIR / f"{task_id}_{video_id}_thumb.jpg"
+                thumb_path = (DOWNLOAD_DIR / f"{task_id}_{safe_video_id}_thumb.jpg").resolve()
                 has_thumb = False
-                if thumb_source:
-                    has_thumb = process_thumbnail(thumb_source, str(thumb_path))
+                if thumb_path.is_relative_to(download_root):
+                    if thumb_source:
+                        has_thumb = process_thumbnail(thumb_source, str(thumb_path))
 
-                # If remote thumbnail failed, check if yt-dlp saved one locally
-                if not has_thumb:
-                    for local_thumb in DOWNLOAD_DIR.glob(f"{task_id}_*"):
-                        if local_thumb.suffix.lower() in [".webp", ".png", ".jpg", ".jpeg"] and local_thumb != thumb_path:
-                            if process_thumbnail(str(local_thumb), str(thumb_path)):
-                                has_thumb = True
-                                break
+                    # If remote thumbnail failed, check if yt-dlp saved one locally
+                    if not has_thumb:
+                        for local_thumb in DOWNLOAD_DIR.glob(f"{task_id}_*"):
+                            if local_thumb.suffix.lower() in [".webp", ".png", ".jpg", ".jpeg"] and local_thumb.resolve() != thumb_path:
+                                if process_thumbnail(str(local_thumb), str(thumb_path)):
+                                    has_thumb = True
+                                    break
 
                 # Inject ID3 tags into MP3
                 try:
@@ -314,7 +435,7 @@ class MusicDownloader:
                             )
                     audio.save()
                 except Exception as tag_err:
-                    print(f"Error tagging MP3: {tag_err}")
+                    logger.warning(f"Error tagging MP3: {tag_err}")
 
                 file_size = mp3_path.stat().st_size
 
@@ -328,10 +449,14 @@ class MusicDownloader:
                     "duration_str": format_duration(duration),
                     "file_size": file_size,
                     "task_id": task_id,
+                    "fsm": fsm,
                 }
 
         except Exception as e:
-            print(f"Error downloading track: {e}")
+            if fsm.current_state not in (DownloadJobState.COMPLETED, DownloadJobState.FAILED):
+                fsm.transition_to(DownloadJobState.FAILED, str(e))
+            logger.error(f"Error downloading track: {e}")
+            MusicDownloader.cleanup(task_id)
             return None
 
     @staticmethod

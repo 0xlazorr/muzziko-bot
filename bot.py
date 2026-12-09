@@ -1,8 +1,10 @@
 import os
+import re
 import sys
 import html
 import time
 import socket
+import asyncio
 import logging
 from collections import OrderedDict
 from typing import Dict, Any
@@ -39,12 +41,13 @@ from config import (
     PAGE_SIZE,
     MAX_FILE_SIZE_BYTES,
 )
-from downloader import MusicDownloader
+from downloader import MusicDownloader, is_allowed_music_url
 from spotify_helper import SpotifyHelper
 from lyrics import LyricsFinder
 from state_machine import (
     DownloadJobFSM,
     DownloadJobState,
+    InvalidStateTransitionError,
     UserInteractionFSM,
     UserInteractionState,
 )
@@ -54,28 +57,50 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# Prevent httpx/httpcore from logging full Telegram Bot API URLs containing BOT_TOKEN
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-USER_FSM_MAP: Dict[int, UserInteractionFSM] = {}
 
-def get_user_fsm(user_id: int) -> UserInteractionFSM:
-    if user_id not in USER_FSM_MAP:
-        USER_FSM_MAP[user_id] = UserInteractionFSM(user_id)
-    return USER_FSM_MAP[user_id]
-
-# Bounded session cache for search queries and track metadata
+# Bounded session cache for search queries, track metadata, and user FSMs
 class SessionCache(OrderedDict):
     def __init__(self, maxsize=500, *args, **kwargs):
         self.maxsize = maxsize
         super().__init__(*args, **kwargs)
 
     def __setitem__(self, key, value):
-        if len(self) >= self.maxsize:
+        if key in self:
+            self.move_to_end(key)
+        elif len(self) >= self.maxsize:
             self.popitem(last=False)
         super().__setitem__(key, value)
 
+
+USER_FSM_MAP: SessionCache = SessionCache(maxsize=2000)
+
+
+def get_user_fsm(user_id: int) -> UserInteractionFSM:
+    if user_id not in USER_FSM_MAP:
+        USER_FSM_MAP[user_id] = UserInteractionFSM(user_id)
+    return USER_FSM_MAP[user_id]
+
+
+def _transition_user_state(update: Update, new_state: UserInteractionState, reason: str = "") -> None:
+    user = update.effective_user
+    if not user:
+        return
+    fsm = get_user_fsm(user.id)
+    try:
+        fsm.transition_to(new_state, reason)
+    except InvalidStateTransitionError as exc:
+        logger.debug("User FSM transition skipped: %s", exc)
+
+
 SEARCH_CACHE = SessionCache(maxsize=500)
 TRACK_METADATA_CACHE = SessionCache(maxsize=1000)
+
+VIDEO_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
 
 
 def create_search_keyboard(search_id: str, page: int, total_items: int) -> InlineKeyboardMarkup:
@@ -144,6 +169,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         arg = context.args[0]
         if arg.startswith("dl_"):
             video_id = arg[3:]
+            if not VIDEO_ID_RE.match(video_id):
+                await update.message.reply_text("❌ Invalid track link.")
+                return
+            _transition_user_state(update, UserInteractionState.DOWNLOADING, "deep link download")
             status_msg = await update.message.reply_text(
                 "⏳ <i>Fetching requested song...</i>",
                 parse_mode=ParseMode.HTML
@@ -153,6 +182,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await send_downloaded_track(update.effective_chat.id, context, track_info, status_msg=status_msg)
             else:
                 await status_msg.edit_text("❌ Failed to download requested track.")
+            _transition_user_state(update, UserInteractionState.IDLE, "deep link download finished")
             return
 
     welcome_text = (
@@ -172,7 +202,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /help command"""
-    username = BOT_USERNAME or (context.bot.username if context.bot else "bot")
+    username = html.escape(BOT_USERNAME or (context.bot.username if context.bot else "bot"))
     help_text = (
         "📖 <b>Universal Music Bot Help</b>\n\n"
         "<b>Commands:</b>\n"
@@ -199,11 +229,14 @@ async def send_downloaded_track(
     audio_path = track_info["audio_path"]
     thumb_path = track_info.get("thumb_path")
     task_id = track_info["task_id"]
+    fsm: DownloadJobFSM | None = track_info.get("fsm")
 
     try:
         # Check Telegram 50MB file size limit
         file_size = track_info["file_size"]
         if file_size > MAX_FILE_SIZE_BYTES:
+            if fsm and fsm.current_state not in (DownloadJobState.COMPLETED, DownloadJobState.FAILED):
+                fsm.transition_to(DownloadJobState.FAILED, "file exceeds Telegram 50MB limit")
             err_msg = (
                 f"⚠️ The track <b>{html.escape(track_info['title'])}</b> is too large ({file_size // (1024*1024)} MB). "
                 "Telegram bots have a 50 MB upload limit."
@@ -213,6 +246,9 @@ async def send_downloaded_track(
             else:
                 await context.bot.send_message(chat_id=chat_id, text=err_msg, parse_mode=ParseMode.HTML)
             return
+
+        if fsm and fsm.current_state == DownloadJobState.TAGGING_METADATA:
+            fsm.transition_to(DownloadJobState.UPLOADING, "uploading audio to Telegram")
 
         # Show uploading status
         await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
@@ -255,6 +291,9 @@ async def send_downloaded_track(
                 if thumb_file:
                     thumb_file.close()
 
+        if fsm and fsm.current_state == DownloadJobState.UPLOADING:
+            fsm.transition_to(DownloadJobState.COMPLETED, "audio uploaded")
+
         # Delete progress message if exists
         if status_msg:
             try:
@@ -263,12 +302,17 @@ async def send_downloaded_track(
                 pass
 
     except Exception as e:
+        if fsm and fsm.current_state not in (DownloadJobState.COMPLETED, DownloadJobState.FAILED):
+            fsm.transition_to(DownloadJobState.FAILED, str(e))
         logger.error(f"Error sending track: {e}")
         err_msg = "❌ An error occurred while uploading the track. Please try again."
-        if status_msg:
-            await status_msg.edit_text(err_msg)
-        else:
-            await context.bot.send_message(chat_id=chat_id, text=err_msg)
+        try:
+            if status_msg:
+                await status_msg.edit_text(err_msg)
+            else:
+                await context.bot.send_message(chat_id=chat_id, text=err_msg)
+        except Exception:
+            pass
 
     finally:
         # Always clean up downloaded files
@@ -279,6 +323,13 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: st
     """Handles direct URL downloads (Spotify, YouTube, SoundCloud)"""
     chat_id = update.effective_chat.id
 
+    if not is_allowed_music_url(url):
+        await update.message.reply_text(
+            "⚠️ Only direct links from <b>Spotify</b>, <b>YouTube</b>, and <b>SoundCloud</b> are supported.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     # Check for Spotify collections (album/playlist)
     if SpotifyHelper.is_spotify_collection(url):
         await update.message.reply_text(
@@ -288,6 +339,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: st
         )
         return
 
+    _transition_user_state(update, UserInteractionState.DOWNLOADING, "url download")
     status_msg = await update.message.reply_text(
         "🔎 <i>Analyzing link and preparing download...</i>",
         parse_mode=ParseMode.HTML
@@ -299,7 +351,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: st
     # Handle Spotify Track URL
     if SpotifyHelper.is_spotify_url(url):
         await status_msg.edit_text("🟢 <i>Fetching Spotify track metadata...</i>", parse_mode=ParseMode.HTML)
-        spotify_info = SpotifyHelper.get_track_info(url)
+        spotify_info = await asyncio.to_thread(SpotifyHelper.get_track_info, url)
         if spotify_info:
             custom_meta = spotify_info
             target = f"ytsearch1:{spotify_info['search_query']}"
@@ -310,6 +362,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: st
             )
         else:
             await status_msg.edit_text("❌ Could not resolve Spotify link. Please try searching by song name.")
+            _transition_user_state(update, UserInteractionState.IDLE, "spotify resolve failed")
             return
     else:
         await status_msg.edit_text("⏳ <i>Downloading audio and converting to 320 kbps MP3...</i>", parse_mode=ParseMode.HTML)
@@ -318,9 +371,11 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: st
     track_info = await MusicDownloader.download_track_async(target, custom_metadata=custom_meta)
     if not track_info:
         await status_msg.edit_text("❌ Failed to download audio from this link. It might be region-restricted or private.")
+        _transition_user_state(update, UserInteractionState.IDLE, "url download failed")
         return
 
     await send_downloaded_track(chat_id, context, track_info, status_msg=status_msg)
+    _transition_user_state(update, UserInteractionState.IDLE, "url download completed")
 
 
 async def song_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -353,15 +408,17 @@ async def lyrics_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clean_q = html.escape(query)
     status_msg = await update.message.reply_text(f"🔎 <i>Searching lyrics for:</i> <b>{clean_q}</b>...", parse_mode=ParseMode.HTML)
 
-    # Try exact or snippet lookup
-    data = LyricsFinder.get_lyrics(query) or LyricsFinder.search_by_lyrics(query)
+    # Try exact or snippet lookup without blocking the event loop
+    data = await asyncio.to_thread(LyricsFinder.get_lyrics, query)
+    if not data:
+        data = await asyncio.to_thread(LyricsFinder.search_by_lyrics, query)
 
     if not data or not data.get("lyrics"):
         # Fallback: find song title via YouTube search first, then fetch lyrics
         search_res = await MusicDownloader.search_async(query, limit=1)
         if search_res:
             top = search_res[0]
-            data = LyricsFinder.get_lyrics(top["title"], top["artist"])
+            data = await asyncio.to_thread(LyricsFinder.get_lyrics, top["title"], top["artist"])
 
     if not data or not data.get("lyrics"):
         await status_msg.edit_text(f"❌ Could not find lyrics for: <b>{clean_q}</b>", parse_mode=ParseMode.HTML)
@@ -394,6 +451,7 @@ async def lyrics_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ])
 
     await status_msg.edit_text(msg_text, parse_mode=ParseMode.HTML, reply_markup=download_btn)
+    _transition_user_state(update, UserInteractionState.LYRICS_DISPLAYED, "lyrics displayed")
 
 
 async def perform_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str):
@@ -420,6 +478,7 @@ async def perform_search(update: Update, context: ContextTypes.DEFAULT_TYPE, que
     keyboard = create_search_keyboard(search_id, page=0, total_items=len(tracks))
 
     await status_msg.edit_text(formatted_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+    _transition_user_state(update, UserInteractionState.SEARCH_DISPLAYED, "search results displayed")
 
 
 async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -476,6 +535,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     # 1. Close menu
     if data == "close":
+        _transition_user_state(update, UserInteractionState.CANCELLED, "closed menu")
         try:
             await query.message.delete()
         except Exception:
@@ -484,14 +544,25 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     # 2. Pagination: pg:<search_id>:<page>
     if data.startswith("pg:"):
-        _, search_id, page_str = data.split(":", 2)
-        page = int(page_str)
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        _, search_id, page_str = parts
+        try:
+            page = int(page_str)
+        except ValueError:
+            return
         session = SEARCH_CACHE.get(search_id)
         if not session:
             await query.edit_message_text("⚠️ This search session expired. Please search again!")
             return
 
         tracks = session["tracks"]
+        total_pages = (len(tracks) + PAGE_SIZE - 1) // PAGE_SIZE
+        if page < 0 or page >= total_pages:
+            return
+
+        _transition_user_state(update, UserInteractionState.PAGINATING, f"page {page}")
         new_text = format_search_text(session["query"], tracks, page=page)
         keyboard = create_search_keyboard(search_id, page=page, total_items=len(tracks))
         await query.edit_message_text(new_text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
@@ -499,13 +570,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     # 3. Download selected track: dl:<search_id>:<index>
     if data.startswith("dl:"):
-        _, search_id, idx_str = data.split(":", 2)
-        idx = int(idx_str)
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        _, search_id, idx_str = parts
+        try:
+            idx = int(idx_str)
+        except ValueError:
+            return
         session = SEARCH_CACHE.get(search_id)
-        if not session or idx >= len(session["tracks"]):
+        if not session or idx < 0 or idx >= len(session["tracks"]):
             await query.edit_message_text("⚠️ This search session expired. Please search again!")
             return
 
+        _transition_user_state(update, UserInteractionState.DOWNLOADING, "selected search track")
         track = session["tracks"][idx]
         title_esc = html.escape(track['title'])
         artist_esc = html.escape(track['artist'])
@@ -519,9 +597,11 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         track_info = await MusicDownloader.download_track_async(track["url"])
         if not track_info:
             await status_msg.edit_text("❌ Failed to download this track. Please select another result.")
+            _transition_user_state(update, UserInteractionState.IDLE, "download failed")
             return
 
         await send_downloaded_track(chat_id, context, track_info, status_msg=status_msg)
+        _transition_user_state(update, UserInteractionState.IDLE, "download completed")
         return
 
     # 4. Download from cached metadata: dl_cached:<task_key>
@@ -552,7 +632,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         title = cached["title"]
         artist = cached["artist"]
         status_msg = await query.message.reply_text(f"📄 Fetching lyrics for <b>{html.escape(title)}</b>...", parse_mode=ParseMode.HTML)
-        lyr_data = LyricsFinder.get_lyrics(title, artist)
+        lyr_data = await asyncio.to_thread(LyricsFinder.get_lyrics, title, artist)
 
         if not lyr_data or not lyr_data.get("lyrics"):
             await status_msg.edit_text(f"❌ Lyrics not found for <b>{html.escape(title)}</b>.", parse_mode=ParseMode.HTML)
@@ -570,19 +650,25 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     # 6. Lyrics selection from search list: lyr_list:<search_id>:<page>
     if data.startswith("lyr_list:"):
-        _, search_id, page_str = data.split(":", 2)
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        _, search_id, page_str = parts
+        try:
+            page = int(page_str)
+        except ValueError:
+            return
         session = SEARCH_CACHE.get(search_id)
         if not session:
             await query.edit_message_text("⚠️ This search session expired. Please search again!")
             return
 
         # Fetch lyrics for the top track of current page
-        page = int(page_str)
         start_idx = page * PAGE_SIZE
-        if start_idx < len(session["tracks"]):
+        if 0 <= start_idx < len(session["tracks"]):
             t = session["tracks"][start_idx]
             status_msg = await query.message.reply_text(f"📄 Fetching lyrics for <b>{html.escape(t['title'])}</b>...", parse_mode=ParseMode.HTML)
-            lyr_data = LyricsFinder.get_lyrics(t["title"], t["artist"])
+            lyr_data = await asyncio.to_thread(LyricsFinder.get_lyrics, t["title"], t["artist"])
             if lyr_data and lyr_data.get("lyrics"):
                 lyrics_body = lyr_data["lyrics"]
                 if len(lyrics_body) > 3500:
@@ -591,6 +677,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                     f"📄 <b>Lyrics:</b> <b>{html.escape(t['title'])}</b> - {html.escape(t['artist'])}\n\n{html.escape(lyrics_body)}",
                     parse_mode=ParseMode.HTML
                 )
+                _transition_user_state(update, UserInteractionState.LYRICS_DISPLAYED, "lyrics from search list")
             else:
                 await status_msg.edit_text(f"❌ Lyrics not found for <b>{html.escape(t['title'])}</b>.", parse_mode=ParseMode.HTML)
 
@@ -619,7 +706,7 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
                             f"🎵 <b>{html.escape(t['title'])}</b>\n"
                             f"👤 <i>{html.escape(t['artist'])}</i>\n"
                             f"⏱ Duration: {t['duration_str']}\n\n"
-                            f"🔗 {t['url']}"
+                            f"🔗 {html.escape(t['url'])}"
                         ),
                         parse_mode=ParseMode.HTML,
                     ),
@@ -639,16 +726,6 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Exception while handling an update:", exc_info=context.error)
 
 
-def main():
-    """Main application runner"""
-    if not BOT_TOKEN:
-        print("\n" + "=" * 60)
-        print("❌ ERROR: TELEGRAM_BOT_TOKEN is not configured!")
-        print("Please edit /opt/muzziko-bot/.env and set:")
-        print("BOT_TOKEN=your_bot_token_from_botfather")
-        print("=" * 60 + "\n")
-        sys.exit(1)
-
 async def post_init(application: Application):
     """Callback executed once the bot successfully connects to Telegram"""
     me = application.bot
@@ -660,7 +737,7 @@ def main():
     if not BOT_TOKEN:
         print("\n" + "=" * 60)
         print("❌ ERROR: TELEGRAM_BOT_TOKEN is not configured!")
-        print("Please edit /opt/muzziko-bot/.env and set:")
+        print("Please edit .env and set:")
         print("BOT_TOKEN=your_bot_token_from_botfather")
         print("=" * 60 + "\n")
         sys.exit(1)
@@ -705,7 +782,7 @@ def main():
     print("📡 Connecting to Telegram network...")
     app.run_polling(
         drop_pending_updates=False,
-        bootstrap_retries=-1,
+        bootstrap_retries=5,
         timeout=20,
         poll_interval=1.0,
     )
