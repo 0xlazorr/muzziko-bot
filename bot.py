@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import re
 import sys
@@ -9,10 +11,15 @@ import logging
 from collections import OrderedDict
 from typing import Dict, Any
 
-# Force IPv4 resolution to eliminate broken IPv6 route timeouts on Linux
+# Prefer IPv4 resolution when family is unspecified while preserving explicit AF_INET6 / IPv6 fallback
 orig_getaddrinfo = socket.getaddrinfo
 def getaddrinfo_ipv4(host, port, family=0, type=0, proto=0, flags=0):
-    return orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+    if family == 0 and isinstance(host, str) and ":" not in host:
+        try:
+            return orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+        except socket.gaierror:
+            pass
+    return orig_getaddrinfo(host, port, family, type, proto, flags)
 socket.getaddrinfo = getaddrinfo_ipv4
 
 from telegram import (

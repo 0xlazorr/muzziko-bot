@@ -1,16 +1,19 @@
 [Unit]
-Description=Universal Telegram Music Downloader Bot
-After=network.target
+Description=Muzziko Telegram Music Bot (Owner Self-Hosted Service)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=lazorr
-WorkingDirectory=/opt/muzziko-bot
-ExecStart=/usr/bin/python3 /opt/muzziko-bot/bot.py
-Restart=always
+WorkingDirectory=%h/muzziko-bot
+ExecStart=/usr/bin/env python3 %h/muzziko-bot/server.py
+Restart=on-failure
 RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
 StandardOutput=journal
 StandardError=journal
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

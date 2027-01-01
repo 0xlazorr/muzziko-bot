@@ -141,3 +141,65 @@ class UserInteractionFSM:
                 f"User [{self.user_id}] illegal transition from {self._state.value} to {new_state.value} ({reason})"
             )
         self._state = new_state
+
+
+class ServiceLifecycleState(Enum):
+    STOPPED = "STOPPED"
+    STARTING = "STARTING"
+    RUNNING = "RUNNING"
+    DEGRADED = "DEGRADED"
+    STOPPING = "STOPPING"
+    FAILED = "FAILED"
+
+
+class ServiceLifecycleFSM:
+    """Explicit FSM governing the self-hosted service supervisor lifecycle."""
+
+    _VALID_TRANSITIONS: Dict[ServiceLifecycleState, Set[ServiceLifecycleState]] = {
+        ServiceLifecycleState.STOPPED: {
+            ServiceLifecycleState.STARTING,
+            ServiceLifecycleState.FAILED,
+        },
+        ServiceLifecycleState.STARTING: {
+            ServiceLifecycleState.RUNNING,
+            ServiceLifecycleState.DEGRADED,
+            ServiceLifecycleState.STOPPING,
+            ServiceLifecycleState.FAILED,
+        },
+        ServiceLifecycleState.RUNNING: {
+            ServiceLifecycleState.DEGRADED,
+            ServiceLifecycleState.STOPPING,
+            ServiceLifecycleState.FAILED,
+        },
+        ServiceLifecycleState.DEGRADED: {
+            ServiceLifecycleState.STARTING,
+            ServiceLifecycleState.STOPPING,
+            ServiceLifecycleState.FAILED,
+        },
+        ServiceLifecycleState.STOPPING: {
+            ServiceLifecycleState.STOPPED,
+            ServiceLifecycleState.FAILED,
+        },
+        ServiceLifecycleState.FAILED: {
+            ServiceLifecycleState.STOPPED,
+            ServiceLifecycleState.STARTING,
+        },
+    }
+
+    def __init__(self, service_name: str = "muzziko-bot"):
+        self.service_name = service_name
+        self._state = ServiceLifecycleState.STOPPED
+
+    @property
+    def current_state(self) -> ServiceLifecycleState:
+        return self._state
+
+    def transition_to(self, new_state: ServiceLifecycleState, reason: str = "") -> None:
+        if new_state == self._state:
+            return
+        allowed = self._VALID_TRANSITIONS.get(self._state, set())
+        if new_state not in allowed:
+            raise InvalidStateTransitionError(
+                f"Service [{self.service_name}] illegal transition from {self._state.value} to {new_state.value} ({reason})"
+            )
+        self._state = new_state

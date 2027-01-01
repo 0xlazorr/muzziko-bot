@@ -4,6 +4,7 @@ import uuid
 import socket
 import asyncio
 import logging
+import tempfile
 import ipaddress
 import urllib.parse
 from pathlib import Path
@@ -147,24 +148,43 @@ def format_duration(seconds: Optional[int]) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
+def _safe_get_following_redirects(url: str, timeout: int = 10, max_redirects: int = 5):
+    """Fetches a URL while validating every redirect target against is_safe_public_url BEFORE requesting it."""
+    current_url = url
+    for _ in range(max_redirects + 1):
+        if not is_safe_public_url(current_url):
+            logger.warning("Blocked unsafe thumbnail URL or redirect target")
+            return None
+        resp = requests.get(current_url, timeout=timeout, stream=True, allow_redirects=False)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location")
+            resp.close()
+            if not location:
+                return None
+            current_url = urllib.parse.urljoin(current_url, location)
+            continue
+        return resp
+    logger.warning("Too many redirects while fetching thumbnail")
+    return None
+
+
 def process_thumbnail(thumb_url_or_path: str, output_path: str) -> bool:
     """
     Downloads or converts any image (WEBP, PNG, JPG) to a standardized RGB JPEG.
     """
-    tmp_path = output_path + ".tmp"
+    tmp_path = None
     try:
         if thumb_url_or_path.startswith("http://") or thumb_url_or_path.startswith("https://"):
-            if not is_safe_public_url(thumb_url_or_path):
-                logger.warning("Blocked unsafe thumbnail URL")
+            resp = _safe_get_following_redirects(thumb_url_or_path, timeout=10)
+            if resp is None:
                 return False
-            with requests.get(thumb_url_or_path, timeout=10, stream=True) as resp:
+            with resp:
                 if resp.status_code != 200:
                     return False
-                if not is_safe_public_url(resp.url):
-                    logger.warning("Blocked unsafe redirected thumbnail URL")
-                    return False
+                parent_dir = os.path.dirname(os.path.abspath(output_path)) or "."
+                fd, tmp_path = tempfile.mkstemp(prefix=".thumb_", suffix=".tmp", dir=parent_dir)
                 total_bytes = 0
-                with open(tmp_path, "wb") as f:
+                with os.fdopen(fd, "wb") as f:
                     for chunk in resp.iter_content(chunk_size=65536):
                         if not chunk:
                             continue
@@ -191,7 +211,7 @@ def process_thumbnail(thumb_url_or_path: str, output_path: str) -> bool:
         logger.warning(f"Error processing thumbnail: {e}")
         return False
     finally:
-        if os.path.exists(tmp_path):
+        if tmp_path and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
